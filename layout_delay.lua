@@ -1,5 +1,5 @@
 -- layout_delay
--- Version: 0.6
+-- Version: 0.7
 --
 -- Etale un delai sur la selection selon la position des fixtures dans un layout.
 -- Les positions sont normalisees de 0 a 1 en x (gauche -> droite) et en y
@@ -121,7 +121,8 @@ local function read_active()
     for attrs in (xml or ""):gmatch("<Channel ([^>]-)/>") do
         local fix = attrs:match('fixture_id="(%d+)"')
         local cha = attrs:match('channel_id="(%d+)"')
-        local sub = attrs:match('sub_index="(%d+)"')
+        -- Sous-fixture : subfixture_id dans un cue (absent pour la sous-fixture 1)
+        local sub = attrs:match('subfixture_id="(%d+)"') or attrs:match('sub_index="(%d+)"')
         local attr = attrs:match('attribute_name="([^"]+)"')
         local key = fix and ("F" .. fix) or (cha and ("C" .. cha))
         if key and attr then
@@ -285,7 +286,9 @@ local function apply(p)
     for _, s in ipairs(sel) do
         local ratio = top > 1e-6 and s.raw / top or 0
         local d = fmt(p.min + (p.max - p.min) * ratio)
-        for attr in pairs(active[s.key] or {}) do
+        -- La sous-fixture 1 n'a pas de numero dans un cue : "F201.1" -> "F201"
+        local values = active[s.key] or active[(s.key:gsub("%.1$", ""))] or {}
+        for attr in pairs(values) do
             if allowed[attr] then
                 if not cmds[attr] then
                     cmds[attr] = { list = {}, order = {} }
