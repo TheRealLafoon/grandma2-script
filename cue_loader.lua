@@ -1,39 +1,36 @@
 -- cue_loader
 -- Author: Samuel Lafond
 -- Date: 12-12-2026
--- Version: 0.2 (remplace GenerateExeIterator)
+-- Version: 0.4 (remplace GenerateExeIterator)
 --
--- Genere une sequence de selection (CMD seulement, aucune fixture) pour une
--- sequence de "looks" posee sur un executeur.
--- Un cue de selection par cue de look ; chaque cue fait :
---     Load Cue <N> Executor $<VAR>
+-- Genere une sequence "loader" (CMD seulement, aucune fixture) pour la
+-- sequence de looks posee sur un executeur.
+-- Un cue de loader par cue de look ; chaque cue fait :
+--     Load Cue <N> Executor <page.exe>
 -- Load prepare le cue sans evenement : rien ne part avant le bump.
--- L'executeur vise est lu dans une variable utilisateur, qu'on change avec
--- la macro "set_<VAR>" (pas besoin de regenerer la selection).
 --
--- Noms automatiques, deduits de la sequence posee sur l'executeur :
---   sequence loader : <seq>_loader      variable : <SEQ>_EXE
---   macro           : set_<SEQ>_EXE
+-- Un loader par executeur. Son nom porte la sequence et l'executeur :
+--     <seq>_<page>_<exe>_loader      ex : strobe_led_1_101_loader
+-- La meme sequence peut donc etre sur plusieurs executeurs (worlds
+-- differents) : chaque executeur a son loader.
+-- Deplacer un executeur : lancer le plugin sur le nouveau, reassigner le
+-- loader, puis lancer le nettoyage.
 --
 -- Utilisation :
---   Plugin X                     -> demande seulement l'executeur
---   Plugin X "1.101"             -> aucune question
---   Plugin X "1.101 VAR SELNAME" -> aucune question, noms imposes
--- Avec un argument, le loader existant est ecrase et le programmer vide
--- sans confirmation.
+--   Plugin X              -> demande l'executeur (ou "clean")
+--   Plugin X "1.101"      -> genere / met a jour le loader de 1.101
+--   Plugin X "clean"      -> liste les loaders obsoletes
+--   Plugin X "clean force"-> les supprime
+-- Un loader est obsolete si son executeur est vide ou porte une autre
+-- sequence que celle de son nom.
 --
--- Nettoyage (apres avoir supprime une sequence *_loader du pool) :
---   Plugin X "clean"        -> liste les macros/variables orphelines
---   Plugin X "clean force"  -> les supprime
---   Plugin X puis "clean"   -> liste dans une popup et demande confirmation
--- Un loader dont la variable pointe un executeur vide est signale, pas supprime.
--- Le nettoyage se base sur les noms : un loader renomme a la main sera vu
--- comme orphelin (d'ou la liste avant suppression).
+-- Les cues sont stockes depuis le programmer Blind Edit : le programmer
+-- normal n'est jamais touche. Un loader existant est mis a jour sur place
+-- (label + CMD) : il garde son assignation d'executeur.
 --
 -- Plugin autonome : n'a pas besoin de utility.lua.
 
 local getO = gma.show.getobj
-local getP = gma.show.property
 
 local function msg(text)
 	gma.feedback("[cue_loader] " .. text)
@@ -54,41 +51,27 @@ local function split(text)
 	return t
 end
 
--- 1 -> "1", 1.5 -> "1.5"
-local function num_str(n)
-	if n == math.floor(n) then return string.format("%d", n) end
-	return tostring(n)
+-- Sequence posee sur l'executeur : parent de son premier cue.
+-- ("Executor X Cue Thru" = premier cue, quel que soit son numero, ex. 0.5)
+local function exe_sequence(exe)
+	local cue = getO.handle("Executor " .. exe .. " Cue Thru")
+	if cue == nil then return nil end
+	return getO.parent(cue)
 end
 
--- Sequence posee sur l'executeur : propriete "Sequence" ("Seq 1(3)"),
--- sinon le nom de l'executeur.
-local function exe_sequence(exe_handle)
-	local prop = getP.get(exe_handle, "Sequence")
-	if prop then
-		local num = string.match(tostring(prop), "(%d+)")
-		if num then
-			local h = getO.handle("Sequence " .. num)
-			if h then return h end
-		end
-	end
-	local name = getP.get(exe_handle, "Name")
-	if name then
-		return getO.handle('Sequence "' .. name .. '"')
-	end
-	return nil
+local function seq_label(seq_handle)
+	return clean(getO.label(seq_handle) or ("seq" .. tostring(getO.number(seq_handle))))
 end
 
--- Cues de la sequence, cue 0 exclu
+-- Cues de la sequence (index 0 = cue 0, ignore). Les numeros sont des chaines.
 local function cue_list(seq_handle)
 	local cues = {}
-	for i = 0, getO.amount(seq_handle) - 1 do
+	for i = 1, getO.amount(seq_handle) - 1 do
 		local c = getO.child(seq_handle, i)
 		if c then
-			local n = tonumber(getO.number(c))
-			if n and n > 0 then
-				local label = getO.label(c) or ("cue " .. num_str(n))
-				cues[#cues + 1] = { num = num_str(n), label = (label:gsub('"', '')) }
-			end
+			local num = tostring(getO.number(c))
+			local label = getO.label(c) or ("cue " .. num)
+			cues[#cues + 1] = { num = num, label = (label:gsub('"', '')) }
 		end
 	end
 	return cues
@@ -101,50 +84,43 @@ local function first_free(kind)
 	return nil
 end
 
--- Objets du pool : { num, label }
-local function pool_list(kind)
+-- Sequences du pool : { num, label }
+local function sequence_list()
 	local list = {}
 	for n = 1, 9999 do
-		local h = getO.handle(kind .. " " .. n)
+		local h = getO.handle("Sequence " .. n)
 		if h then list[#list + 1] = { num = n, label = getO.label(h) or "" } end
 	end
 	return list
 end
 
--- Nettoyage : une macro set_<KEY>_EXE sans sequence <key>_loader est orpheline
--- -> on supprime la macro et la variable <KEY>_EXE.
--- mode : "report" (liste seulement), "confirm" (popup), "force" (sans question)
+-- Nettoyage. mode : "report" (liste), "confirm" (popup), "force" (sans question)
 local function clean_loaders(mode)
-	local loaders = {}
-	for _, s in ipairs(pool_list("Sequence")) do
-		loaders[string.upper(s.label)] = true
-	end
-
-	local orphans, broken = {}, {}
-	for _, m in ipairs(pool_list("Macro")) do
-		local key = string.match(m.label, "^set_(.+)_EXE$")
-		if key then
-			local var = key .. "_EXE"
-			if loaders[string.upper(key) .. "_LOADER"] then
-				local exe = gma.user.getvar(var)
-				if not exe or getO.handle("Executor " .. exe) == nil then
-					broken[#broken + 1] = var .. " = " .. tostring(exe)
-				end
-			else
-				orphans[#orphans + 1] = { macro = m.num, label = m.label, var = var }
+	local obsolete = {}
+	for _, s in ipairs(sequence_list()) do
+		local prefix, page, num = string.match(s.label, "^(.+)_(%d+)_(%d+)_loader$")
+		if prefix then
+			local exe = page .. "." .. num
+			local seq = exe_sequence(exe)
+			local why
+			if seq == nil then
+				why = "executeur " .. exe .. " vide"
+			elseif seq_label(seq) ~= prefix then
+				why = "executeur " .. exe .. " porte " .. seq_label(seq)
+			end
+			if why then
+				obsolete[#obsolete + 1] = { num = s.num, label = s.label, why = why }
 			end
 		end
 	end
 
-	for _, b in ipairs(broken) do
-		msg("Attention : loader present mais executeur vide : $" .. b)
-	end
-	if #orphans == 0 then msg("Rien a nettoyer"); return end
+	if #obsolete == 0 then msg("Rien a nettoyer"); return end
 
 	local text = ""
-	for _, o in ipairs(orphans) do
-		text = text .. string.format('macro %d "%s" + $%s\n', o.macro, o.label, o.var)
-		msg(string.format('Orphelin : macro %d "%s" + $%s', o.macro, o.label, o.var))
+	for _, o in ipairs(obsolete) do
+		local line = string.format('sequence %d "%s" (%s)', o.num, o.label, o.why)
+		text = text .. line .. "\n"
+		msg("Obsolete : " .. line)
 	end
 
 	if mode == "report" then
@@ -152,94 +128,83 @@ local function clean_loaders(mode)
 		return
 	end
 	if mode == "confirm" and not gma.gui.confirm("cue_loader : nettoyage",
-		"Supprimer ces objets ?\n" .. text) then
+		"Supprimer ces loaders ?\n" .. text) then
 		msg("Annule"); return
 	end
 
-	for _, o in ipairs(orphans) do
-		gma.cmd(string.format("Delete Macro 1.%d /nc", o.macro))
-		gma.user.setvar(o.var, nil)
+	for _, o in ipairs(obsolete) do
+		gma.cmd(string.format("Delete Sequence %d /nc", o.num))
 	end
-	msg(#orphans .. " loader(s) nettoye(s)")
+	msg(#obsolete .. " loader(s) supprime(s)")
+end
+
+local function generate(exe, interactive)
+	local page, num = string.match(exe, "^(%d+)%.(%d+)$")
+	if not page then msg("Executeur au format page.exe (ex: 1.101) : " .. exe); return end
+
+	local seq_handle = exe_sequence(exe)
+	if seq_handle == nil then msg("Executeur " .. exe .. " vide (ou sequence sans cue)"); return end
+	local name = seq_label(seq_handle)
+	if string.match(name, "_loader$") then
+		msg("L'executeur " .. exe .. " porte deja un loader (" .. name .. ")"); return
+	end
+
+	local cues = cue_list(seq_handle)
+	if #cues == 0 then msg("La sequence " .. name .. " n'a aucun cue"); return end
+
+	local loader = name .. "_" .. page .. "_" .. num .. "_loader"
+
+	-- loader mis a jour s'il existe (il garde son assignation), sinon cree
+	local loader_handle = getO.handle('Sequence "' .. loader .. '"')
+	local seq_num
+	if loader_handle then
+		if interactive and not gma.gui.confirm("cue_loader", loader .. " existe deja, mettre a jour ?") then
+			msg("Annule"); return
+		end
+		seq_num = tonumber(getO.number(loader_handle))
+	else
+		seq_num = first_free("Sequence")
+		if seq_num == nil then msg("Aucune sequence libre"); return end
+	end
+
+	-- Store depuis le programmer Blind Edit : le programmer normal n'est pas touche
+	gma.cmd("BlindEdit On")
+	gma.cmd("ClearAll")
+	for i, cue in ipairs(cues) do
+		-- Un cue existant est garde, seuls label et CMD sont reecrits.
+		-- (Vider la sequence la ferait supprimer par la MA, avec son assignation.)
+		if getO.handle(string.format("Sequence %d Cue %d", seq_num, i)) == nil then
+			gma.cmd(string.format("Store Sequence %d Cue %d /nc", seq_num, i))
+		end
+		gma.cmd(string.format('Label Sequence %d Cue %d "%s"', seq_num, i, cue.label))
+		gma.cmd(string.format('Assign Sequence %d Cue %d /cmd="Load Cue %s Executor %s"',
+			seq_num, i, cue.num, exe))
+	end
+	gma.cmd("ClearAll")
+	gma.cmd("BlindEdit Off")
+
+	-- cues en trop si la sequence de looks a perdu des cues
+	if getO.handle(string.format("Sequence %d Cue %d Thru", seq_num, #cues + 1)) then
+		gma.cmd(string.format("Delete Sequence %d Cue %d Thru 9999 /nc", seq_num, #cues + 1))
+	end
+	gma.cmd(string.format('Label Sequence %d "%s"', seq_num, loader))
+
+	msg(string.format('Sequence %d "%s" : %d cues -> Executor %s', seq_num, loader, #cues, exe))
 end
 
 local function cue_loader(arg)
 	local args = split(arg)
-	local interactive = (#args == 0)
 
 	if args[1] == "clean" then
 		clean_loaders(args[2] == "force" and "force" or "report")
 		return
 	end
+	if args[1] then generate(args[1], false); return end
 
-	-- 1. executeur des looks (ou "clean")
-	local exe = args[1] or gma.textinput("Executeur des looks (ex: 1.101) ou clean", "")
-	if not exe or exe == "" then msg("Annule"); return end
-	if exe == "clean" then clean_loaders("confirm"); return end
-	local exe_handle = getO.handle("Executor " .. exe)
-	if exe_handle == nil then msg("Executeur " .. exe .. " vide ou introuvable"); return end
-
-	local seq_handle = exe_sequence(exe_handle)
-	if seq_handle == nil then msg("Aucune sequence sur l'executeur " .. exe); return end
-	-- label = nom sans le numero ("strobe_led" et non "strobe_led 1")
-	local seq_name = getO.label(seq_handle) or ("seq" .. getO.number(seq_handle))
-
-	local cues = cue_list(seq_handle)
-	if #cues == 0 then msg("La sequence " .. seq_name .. " n'a aucun cue"); return end
-
-	-- 2. noms deduits de la sequence des looks (args 2 et 3 : surcharge optionnelle)
-	local var = clean(((args[2] or (string.upper(clean(seq_name)) .. "_EXE")):gsub("^%$", "")))
-	local sel = clean(args[3] or (clean(seq_name) .. "_loader"))
-
-	if interactive and not gma.gui.confirm("cue_loader",
-		"Le programmer va etre vide (ClearAll). Continuer ?") then
-		msg("Annule"); return
-	end
-	gma.cmd("ClearAll")
-
-	-- 3. sequence de selection : reutilisee si elle existe, sinon creee
-	local sel_handle = getO.handle('Sequence "' .. sel .. '"')
-	local sel_num
-	if sel_handle then
-		if interactive and not gma.gui.confirm("cue_loader", sel .. " existe deja, ecraser ?") then
-			msg("Annule"); return
-		end
-		sel_num = tonumber(getO.number(sel_handle))
-		gma.cmd(string.format("Delete Sequence %d Cue 1 Thru 9999 /nc", sel_num))
-	else
-		sel_num = first_free("Sequence")
-		if sel_num == nil then msg("Aucune sequence libre"); return end
-	end
-
-	for i, cue in ipairs(cues) do
-		gma.cmd(string.format("Store Sequence %d Cue %d /nc", sel_num, i))
-		gma.cmd(string.format('Label Sequence %d Cue %d "%s"', sel_num, i, cue.label))
-		gma.cmd(string.format('Assign Sequence %d Cue %d /cmd="Load Cue %s Executor $%s"',
-			sel_num, i, cue.num, var))
-	end
-	gma.cmd(string.format('Label Sequence %d "%s"', sel_num, sel))
-
-	-- 4. variable : valeur = numero de l'executeur (ex: 1.101)
-	gma.user.setvar(var, exe)
-
-	-- 5. macro pour changer l'executeur plus tard.
-	--    "@" en fin de ligne : la commande attend la saisie (ex: 1.101 + Please).
-	local macro = "set_" .. var
-	local macro_num
-	local macro_handle = getO.handle('Macro "' .. macro .. '"')
-	if macro_handle then
-		macro_num = tonumber(getO.number(macro_handle))
-	else
-		macro_num = first_free("Macro")
-		if macro_num == nil then msg("Aucune macro libre"); return end
-		gma.cmd(string.format("Store Macro 1.%d /nc", macro_num))
-		gma.cmd(string.format('Label Macro 1.%d "%s"', macro_num, macro))
-		gma.cmd(string.format("Store Macro 1.%d.1 /nc", macro_num))
-	end
-	gma.cmd(string.format('Assign Macro 1.%d.1 /cmd="SetUserVar $%s = @"', macro_num, var))
-
-	msg(string.format('Sequence %d "%s" : %d cues -> Executor $%s (= %s), macro %d "%s"',
-		sel_num, sel, #cues, var, exe, macro_num, macro))
+	local input = gma.textinput("Executeur des looks (ex: 1.101) ou clean", "")
+	if not input or input == "" then msg("Annule"); return end
+	if input == "clean" then clean_loaders("confirm"); return end
+	generate(input, true)
 end
 
 return cue_loader
