@@ -1,7 +1,7 @@
 -- cue_loader
 -- Author: Samuel Lafond
 -- Date: 12-12-2026
--- Version: 0.4 (remplace GenerateExeIterator)
+-- Version: 0.5 (remplace GenerateExeIterator)
 --
 -- Genere une sequence "loader" (CMD seulement, aucune fixture) pour la
 -- sequence de looks posee sur un executeur.
@@ -138,19 +138,22 @@ local function clean_loaders(mode)
 	msg(#obsolete .. " loader(s) supprime(s)")
 end
 
+-- Renvoie un message d'erreur si l'executeur n'est pas utilisable, sinon nil
+-- (rien n'est modifie avant ces verifications).
 local function generate(exe, interactive)
 	local page, num = string.match(exe, "^(%d+)%.(%d+)$")
-	if not page then msg("Executeur au format page.exe (ex: 1.101) : " .. exe); return end
+	-- messages courts : ils s'affichent dans le titre de la saisie (~40 car.)
+	if not page then return exe .. " : format page.exe" end
 
 	local seq_handle = exe_sequence(exe)
-	if seq_handle == nil then msg("Executeur " .. exe .. " vide (ou sequence sans cue)"); return end
+	if seq_handle == nil then return exe .. " vide" end
 	local name = seq_label(seq_handle)
 	if string.match(name, "_loader$") then
-		msg("L'executeur " .. exe .. " porte deja un loader (" .. name .. ")"); return
+		return exe .. " est un loader"
 	end
 
 	local cues = cue_list(seq_handle)
-	if #cues == 0 then msg("La sequence " .. name .. " n'a aucun cue"); return end
+	if #cues == 0 then return exe .. " : aucun cue" end
 
 	local loader = name .. "_" .. page .. "_" .. num .. "_loader"
 
@@ -190,6 +193,10 @@ local function generate(exe, interactive)
 	gma.cmd(string.format('Label Sequence %d "%s"', seq_num, loader))
 
 	msg(string.format('Sequence %d "%s" : %d cues -> Executor %s', seq_num, loader, #cues, exe))
+	if interactive then
+		gma.gui.msgbox("cue_loader", string.format("%s : %s\nSequence %d, %d cues -> Executor %s",
+			loader_handle and "Mis a jour" or "Cree", loader, seq_num, #cues, exe))
+	end
 end
 
 local function cue_loader(arg)
@@ -199,12 +206,26 @@ local function cue_loader(arg)
 		clean_loaders(args[2] == "force" and "force" or "report")
 		return
 	end
-	if args[1] then generate(args[1], false); return end
+	if args[1] then
+		local err = generate(args[1], false)
+		if err then msg("Rien cree : " .. err) end
+		return
+	end
 
-	local input = gma.textinput("Executeur des looks (ex: 1.101) ou clean", "")
-	if not input or input == "" then msg("Annule"); return end
-	if input == "clean" then clean_loaders("confirm"); return end
-	generate(input, true)
+	-- interactif : en cas d'erreur, on redemande avec la raison dans le titre
+	-- (gma.gui.msgbox ne bloque pas : la saisie s'ouvrirait par-dessus)
+	local title = "Executeur des looks (ex: 1.101) ou clean"
+	local input = ""
+	while true do
+		input = gma.textinput(title, input)
+		if not input or input == "" then msg("Annule"); return end
+		input = (input:gsub("^%s+", ""):gsub("%s+$", ""))
+		if input == "clean" then clean_loaders("confirm"); return end
+		local err = generate(input, true)
+		if not err then return end
+		msg("Rien cree : " .. err)
+		title = err .. " / exe valide ou clean"
+	end
 end
 
 return cue_loader
